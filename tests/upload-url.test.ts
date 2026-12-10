@@ -30,6 +30,14 @@ describe('getUploadSignedUrl', () => {
   it('signs the size when it is passed', async () => {
     expect(await signedHeaders({}, 300)).toContain('content-length');
   });
+
+  it('fails the request when the cleanup store cannot mark the key', async () => {
+    const Adapter = (await import('../index.js')).default;
+    const cleanupKeyValueAdapter = { listByPrefix: async () => [], set: async () => { throw new Error('kv down'); }, delete: async () => {} };
+    const adapter = new Adapter({ ...OPTIONS, cleanupKeyValueAdapter } as any);
+
+    await expect(adapter.getUploadSignedUrl('photos/cat.png', 'image/png')).rejects.toThrow('kv down');
+  });
 });
 
 describe('strictContentType warning', () => {
