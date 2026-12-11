@@ -13,6 +13,8 @@ import type { StorageAdapter } from "adminforth";
 import { afLogger, convertPeriodToSeconds } from "adminforth";
 import type { AdapterOptions } from "./types.js";
 
+const CLEANUP_BATCH_SIZE = 100;
+
 export default class AdminForthAdapterS3Storage implements StorageAdapter {
   protected s3: S3Client;
   protected options: AdapterOptions;
@@ -41,30 +43,33 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
   }
   protected async runCleanup(): Promise<void> {
     afLogger.debug("Running cleanup for S3-compatible storage adapter...");
-    //Getting cleanup records from the key-value adapter
-    const cleanupRecords: Record<string, string>[] = await this.options.cleanupKeyValueAdapter.listByPrefix("clean=true||", 10);
-    for (const cleanupRecord of cleanupRecords) {
-      const cleanupKey = Object.keys(cleanupRecord)[0];
-      if (!cleanupKey) {
-        afLogger.error("Skipping cleanup record because it has no key");
-        continue;
-      }
+    const gracePeriodSeconds = convertPeriodToSeconds(this.options.cleanupGracePeriod);
+    // markers are listed oldest first (the key starts with an ISO date), so the run goes batch by batch through the
+    // expired backlog and stops at the first marker still in the grace period
+    while (true) {
+      const cleanupRecords: Record<string, string>[] = await this.options.cleanupKeyValueAdapter.listByPrefix("clean=true||", CLEANUP_BATCH_SIZE);
+      let removedMarkers = 0;
+      for (const cleanupRecord of cleanupRecords) {
+        const cleanupKey = Object.keys(cleanupRecord)[0];
+        if (!cleanupKey) {
+          afLogger.error("Skipping cleanup record because it has no key");
+          continue;
+        }
 
-      let timestamp: string;
-      let originalKey: string;
-      try {
-        ({ timestamp, originalKey } = this.parceCleanupKey(cleanupKey));
-      } catch (error) {
-        afLogger.error(`Skipping cleanup key with invalid format: ${cleanupKey}. Error: ${error}`);
-        continue;
-      }
-      
-      afLogger.debug(`Processing cleanup key: ${cleanupKey}, original key: ${originalKey}, timestamp: ${timestamp}`);
-      const cleanupTime = new Date(timestamp);
-      const now = new Date();
-      const gracePeriodSeconds = convertPeriodToSeconds(this.options.cleanupGracePeriod);
-      //check if the cleanup record is older than the grace period
-      if ((now.getTime() - cleanupTime.getTime()) / 1000 > gracePeriodSeconds) {
+        let timestamp: string;
+        let originalKey: string;
+        try {
+          ({ timestamp, originalKey } = this.parceCleanupKey(cleanupKey));
+        } catch (error) {
+          afLogger.error(`Skipping cleanup key with invalid format: ${cleanupKey}. Error: ${error}`);
+          continue;
+        }
+
+        afLogger.debug(`Processing cleanup key: ${cleanupKey}, original key: ${originalKey}, timestamp: ${timestamp}`);
+        //check if the cleanup record is older than the grace period
+        if ((Date.now() - new Date(timestamp).getTime()) / 1000 <= gracePeriodSeconds) {
+          return;
+        }
         afLogger.debug(`Key: ${originalKey} is expired. Checking if it can be deleted...`);
         const notDeletionKey = await this.options.cleanupKeyValueAdapter.get('clean=false||' + originalKey);
         afLogger.debug(`Not deletion key: ${notDeletionKey}`);
@@ -73,6 +78,7 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
           // If the key is marked for not deletion, we skip the deletion process and remove the cleanup marker
           afLogger.debug(`Key: ${originalKey} is marked for not deletion. Skipping...`);
           await this.options.cleanupKeyValueAdapter.delete(cleanupKey);
+          removedMarkers++;
         } else {
           // If the key is not marked for not deletion, we proceed to delete the object from S3 and remove the cleanup marker
           afLogger.debug(`Deleting key: ${originalKey} from S3...`);
@@ -85,11 +91,15 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
             );
             afLogger.debug(`Key: ${originalKey} deleted from S3. Removing cleanup marker...`);
             await this.options.cleanupKeyValueAdapter.delete(cleanupKey);
+            removedMarkers++;
           } catch (error) {
             afLogger.error(`Error deleting key: ${originalKey} from S3: ${error}`);
           }
         }
-
+      }
+      // a batch with nothing removed, e.g. while the storage fails, would be listed again unchanged
+      if (cleanupRecords.length < CLEANUP_BATCH_SIZE || removedMarkers === 0) {
+        return;
       }
     }
   }

@@ -1,0 +1,64 @@
+import { describe, expect, it, vi } from 'vitest';
+
+const afLogger = vi.hoisted(() => ({ warn: vi.fn(), debug: vi.fn(), error: vi.fn(), info: vi.fn() }));
+// a zero grace period: every marker with a past timestamp is expired
+vi.mock('adminforth', () => ({ afLogger, convertPeriodToSeconds: () => 0 }));
+
+const OPTIONS = { bucket: 'test-bucket', region: 'auto', endpoint: 'https://account.r2.cloudflarestorage.com', accessKeyId: 'AKIATEST', secretAccessKey: 'secret' };
+
+// an in-memory store that lists keys sorted, as every key-value adapter does
+function memoryStore(keys: string[]) {
+  const store = new Map(keys.map((key) => [key, '1']));
+  return {
+    store,
+    get: async (key: string) => store.get(key) ?? null,
+    set: async (key: string, value: string) => { store.set(key, value); },
+    delete: async (key: string) => { store.delete(key); },
+    listByPrefix: async (prefix: string, limit: number) => [...store.keys()].filter((key) => key.startsWith(prefix)).sort()
+      .slice(0, limit).map((key) => ({ [key]: store.get(key)! })),
+  };
+}
+
+async function adapterWith(keys: string[], send: (command: any) => Promise<unknown>) {
+  const Adapter = (await import('../index.js')).default;
+  const cleanupKeyValueAdapter = memoryStore(keys);
+  const adapter: any = new Adapter({ ...OPTIONS, cleanupKeyValueAdapter } as any);
+  adapter.getClient = () => ({ send });
+  return { adapter, store: cleanupKeyValueAdapter.store };
+}
+
+const marker = (date: string, i: number) => `clean=true||${date}||file-${String(i).padStart(4, '0')}`;
+
+describe('runCleanup', () => {
+  it('clears an expired backlog larger than one batch in one run', async () => {
+    const send = vi.fn(async () => ({}));
+    const { adapter, store } = await adapterWith(Array.from({ length: 250 }, (_, i) => marker('2020-01-01T00:00:00.000Z', i)), send);
+
+    await adapter.runCleanup();
+
+    expect(send).toHaveBeenCalledTimes(250);
+    expect(store.size).toBe(0);
+  });
+
+  it('stops at the first marker still in the grace period', async () => {
+    const send = vi.fn(async () => ({}));
+    const expired = Array.from({ length: 150 }, (_, i) => marker('2020-01-01T00:00:00.000Z', i));
+    const fresh = Array.from({ length: 150 }, (_, i) => marker('2999-01-01T00:00:00.000Z', i));
+    const { adapter, store } = await adapterWith([...expired, ...fresh], send);
+
+    await adapter.runCleanup();
+
+    expect(send).toHaveBeenCalledTimes(150);
+    expect([...store.keys()]).toEqual(fresh);
+  });
+
+  it('does not loop forever when the storage refuses every delete', async () => {
+    const send = vi.fn(async () => { throw new Error('storage down'); });
+    const { adapter, store } = await adapterWith(Array.from({ length: 250 }, (_, i) => marker('2020-01-01T00:00:00.000Z', i)), send);
+
+    await adapter.runCleanup();
+
+    expect(send).toHaveBeenCalledTimes(100);
+    expect(store.size).toBe(250);
+  });
+});
