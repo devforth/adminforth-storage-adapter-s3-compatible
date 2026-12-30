@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { S3Client } from '@aws-sdk/client-s3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const afLogger = vi.hoisted(() => ({ warn: vi.fn(), debug: vi.fn(), error: vi.fn(), info: vi.fn() }));
 // a zero grace period: every marker with a past timestamp is expired
@@ -23,7 +24,9 @@ async function adapterWith(keys: string[], send: (command: any) => Promise<unkno
   const Adapter = (await import('../index.js')).default;
   const cleanupKeyValueAdapter = memoryStore(keys);
   const adapter: any = new Adapter({ ...OPTIONS, cleanupKeyValueAdapter } as any);
-  adapter.getClient = () => ({ send });
+  // a real client, because upload URLs are signed with it, only the calls to the storage are replaced
+  const client = Object.assign(new S3Client({ region: OPTIONS.region, credentials: OPTIONS }), { send });
+  adapter.getClient = () => client;
   return { adapter, store: cleanupKeyValueAdapter.store };
 }
 
@@ -60,5 +63,44 @@ describe('runCleanup', () => {
 
     expect(send).toHaveBeenCalledTimes(100);
     expect(store.size).toBe(250);
+  });
+});
+
+describe('upload URL and the cleanup', () => {
+  const KEY = 'game_images/chess.png';
+
+  // keys the cleanup deletes from the storage when the grace period of all markers is over
+  async function cleanedUp(steps: (adapter: any) => Promise<void>) {
+    const send = vi.fn(async (_command: any) => ({}));
+    const { adapter } = await adapterWith([], send);
+    await steps(adapter);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2999-01-01'));
+    await adapter.runCleanup();
+    return send.mock.calls.map(([command]) => command.input.Key);
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps the file of a saved record when a new upload URL is issued for the same key', async () => {
+    expect(await cleanedUp(async (adapter) => {
+      await adapter.getUploadSignedUrl(KEY, 'image/png');
+      await adapter.markKeyForNotDeletion(KEY);
+      await adapter.getUploadSignedUrl(KEY, 'image/png');
+    })).toEqual([]);
+  });
+
+  it('deletes an upload that no record was saved with', async () => {
+    expect(await cleanedUp(async (adapter) => {
+      await adapter.getUploadSignedUrl(KEY, 'image/png');
+    })).toEqual([KEY]);
+  });
+
+  it('deletes the file of a saved record after it is marked for deletion', async () => {
+    expect(await cleanedUp(async (adapter) => {
+      await adapter.markKeyForNotDeletion(KEY);
+      await adapter.markKeyForDeletion(KEY);
+    })).toEqual([KEY]);
   });
 });

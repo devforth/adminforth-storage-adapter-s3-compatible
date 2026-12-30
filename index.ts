@@ -192,7 +192,8 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
       ...(this.options.strictContentType && { signableHeaders: new Set(['content-type']) }),
     });
     if (this.options.cleanupKeyValueAdapter) {
-      await this.markKeyForDeletion(key);
+      // not markKeyForDeletion: a saved record can already use this key, and its clean=false marker must stay
+      await this.options.cleanupKeyValueAdapter.set(this.getCleanupDeletionMarkKey(key), key);
     }
     return {
       uploadUrl,
