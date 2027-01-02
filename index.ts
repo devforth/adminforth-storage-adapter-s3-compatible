@@ -73,10 +73,16 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
         afLogger.debug(`Key: ${originalKey} is expired. Checking if it can be deleted...`);
         const notDeletionKey = await this.options.cleanupKeyValueAdapter.get('clean=false||' + originalKey);
         afLogger.debug(`Not deletion key: ${notDeletionKey}`);
+        const lastMark = await this.options.cleanupKeyValueAdapter.get(this.getCleanupLastMarkKey(originalKey));
         //check if the key is marked for not deletion
         if (notDeletionKey) {
           // If the key is marked for not deletion, we skip the deletion process and remove the cleanup marker
           afLogger.debug(`Key: ${originalKey} is marked for not deletion. Skipping...`);
+          await this.options.cleanupKeyValueAdapter.delete(cleanupKey);
+          await this.options.cleanupKeyValueAdapter.delete(this.getCleanupLastMarkKey(originalKey));
+          removedMarkers++;
+        } else if (lastMark && lastMark > timestamp) {
+          // the file was marked again later, e.g. by the delete of its record, so the grace period counts from there
           await this.options.cleanupKeyValueAdapter.delete(cleanupKey);
           removedMarkers++;
         } else {
@@ -91,6 +97,7 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
             );
             afLogger.debug(`Key: ${originalKey} deleted from S3. Removing cleanup marker...`);
             await this.options.cleanupKeyValueAdapter.delete(cleanupKey);
+            await this.options.cleanupKeyValueAdapter.delete(this.getCleanupLastMarkKey(originalKey));
             removedMarkers++;
           } catch (error) {
             afLogger.error(`Error deleting key: ${originalKey} from S3: ${error}`);
@@ -140,6 +147,17 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
 
   protected getCleanupNotDeletionMarkKey(key: string): string {
     return `clean=false||${key}`;
+  }
+
+  // holds the time of the last deletion mark of the file
+  protected getCleanupLastMarkKey(key: string): string {
+    return `clean=last||${key}`;
+  }
+
+  protected async setDeletionMark(key: string): Promise<void> {
+    const cleanupMarkerKey = this.getCleanupDeletionMarkKey(key);
+    await this.options.cleanupKeyValueAdapter.set(cleanupMarkerKey, key);
+    await this.options.cleanupKeyValueAdapter.set(this.getCleanupLastMarkKey(key), cleanupMarkerKey.split('||')[1]);
   }
 
   protected encodeKeyForUrl(key: string): string {
@@ -193,7 +211,7 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
     });
     if (this.options.cleanupKeyValueAdapter) {
       // not markKeyForDeletion: a saved record can already use this key, and its clean=false marker must stay
-      await this.options.cleanupKeyValueAdapter.set(this.getCleanupDeletionMarkKey(key), key);
+      await this.setDeletionMark(key);
     }
     return {
       uploadUrl,
@@ -231,8 +249,7 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
       this.deleteKeyFromS3(key);
       return;
     }
-    const cleanupMarkerKey = this.getCleanupDeletionMarkKey(key);
-    await this.options.cleanupKeyValueAdapter.set(cleanupMarkerKey, key);
+    await this.setDeletionMark(key);
     await this.options.cleanupKeyValueAdapter.delete(this.getCleanupNotDeletionMarkKey(key));
   }
 
@@ -259,8 +276,11 @@ export default class AdminForthAdapterS3Storage implements StorageAdapter {
 
     try {
       await this.getClient().send(new HeadBucketCommand({ Bucket: this.options.bucket }));
-    } catch {
-      throw new Error(`Bucket "${this.options.bucket}" does not exist`);
+    } catch (e: any) {
+      if (e.$metadata?.httpStatusCode === 404) {
+        throw new Error(`Bucket "${this.options.bucket}" does not exist`);
+      }
+      throw Object.assign(new Error(`Could not check bucket "${this.options.bucket}": ${e.code ?? e.$metadata?.httpStatusCode ?? e.name} ${e.message}`), { cause: e });
     }
 
     afLogger.debug(`S3-compatible adapter initialized for bucket ${this.options.bucket}`);

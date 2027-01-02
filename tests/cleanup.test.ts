@@ -55,6 +55,41 @@ describe('runCleanup', () => {
     expect([...store.keys()]).toEqual(fresh);
   });
 
+  it('counts the grace period from the last mark, not from the upload', async () => {
+    const send = vi.fn(async () => ({}));
+    const { adapter, store } = await adapterWith([], send);
+    vi.useFakeTimers({ now: new Date('2020-01-01T00:00:00.000Z') });
+    await adapter.markKeyForDeletion('a.png'); // the upload
+    await adapter.markKeyForNotDeletion('a.png'); // the save of the record
+    vi.setSystemTime('2999-01-01T00:00:00.000Z');
+    await adapter.markKeyForDeletion('a.png'); // the delete of the record
+    vi.useRealTimers();
+
+    await adapter.runCleanup();
+    expect(send).not.toHaveBeenCalled();
+    expect([...store.keys()].filter((key) => key.startsWith('clean=true||'))).toEqual(['clean=true||2999-01-01T00:00:00.000Z||a.png']);
+
+    vi.useFakeTimers({ now: new Date('2999-01-02T00:00:00.000Z') });
+    await adapter.runCleanup();
+    vi.useRealTimers();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(store.size).toBe(0);
+  });
+
+  it('keeps a new upload to the path of a deleted file for its own grace period', async () => {
+    const send = vi.fn(async () => ({}));
+    const { adapter, store } = await adapterWith([], send);
+    vi.useFakeTimers({ now: new Date('2020-01-01T00:00:00.000Z') });
+    await adapter.markKeyForDeletion('a.png');
+    vi.setSystemTime('2999-01-01T00:00:00.000Z');
+    await adapter.getUploadSignedUrl('a.png', 'image/png');
+    vi.useRealTimers();
+
+    await adapter.runCleanup();
+    expect(send).not.toHaveBeenCalled();
+    expect([...store.keys()].filter((key) => key.startsWith('clean=true||'))).toEqual(['clean=true||2999-01-01T00:00:00.000Z||a.png']);
+  });
+
   it('does not loop forever when the storage refuses every delete', async () => {
     const send = vi.fn(async () => { throw new Error('storage down'); });
     const { adapter, store } = await adapterWith(Array.from({ length: 250 }, (_, i) => marker('2020-01-01T00:00:00.000Z', i)), send);
